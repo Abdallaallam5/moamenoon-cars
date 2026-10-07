@@ -161,7 +161,7 @@ window.CarView = (() => {
         <div class="cv-main">
           ${imgs.length ? `<img id="cvImg" alt="${esc(title(c))}">` : `<div class="noimg">${ICON_NOIMG}</div>`}
           ${many ? `<button class="nav-btn prev" type="button" data-prev aria-label="${esc(t('prev'))}">‹</button><button class="nav-btn next" type="button" data-next aria-label="${esc(t('next'))}">›</button>` : ''}
-          ${imgs.length ? `<span class="cv-count" id="cvCount"></span>` : ''}
+          ${imgs.length ? `<span class="cv-count" id="cvCount" dir="ltr"></span>` : ''}
           ${c.status === 'sold' ? `<span class="sold-band">${esc(t('sold'))}</span>` : ''}
         </div>
         ${many ? `<div class="cv-thumbs">${imgs.map((im, i) => `<button type="button" data-thumb="${i}"><img src="${esc(im.thumb || im.url)}" alt="" loading="lazy"></button>`).join('')}</div>` : ''}
