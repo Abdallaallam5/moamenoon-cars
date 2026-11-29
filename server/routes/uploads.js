@@ -16,7 +16,7 @@ router.use(
   })
 );
 
-/** Upload permissions for 1-8 photos. The browser then sends each photo straight to Cloudinary. */
+/** Upload permissions for 1-6 photos. The browser then sends each photo straight to Cloudinary. */
 router.post('/sign', (req, res) => {
   const count = Number((req.body || {}).count);
   if (!Number.isInteger(count) || count < 1 || count > cdn.MAX_IMAGES) return res.status(400).json({ error: 'TOO_MANY_IMAGES', field: 'images' });

@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const { CLOUDINARY, CLOUDINARY_FOLDER } = require('./config');
 const { ValidationError } = require('./validate');
 
-const MAX_IMAGES = 8;
+const MAX_IMAGES = 6;
 // applied by Cloudinary when the photo arrives, so the stored original is already a reasonable size
 const INCOMING = 'c_limit,w_1600,h_1600';
 const FORMATS = 'jpg,jpeg,png,webp';

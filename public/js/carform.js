@@ -3,7 +3,7 @@ window.CarForm = (() => {
   'use strict';
   const S = window.Site;
   const { $, $$, t, esc } = S;
-  const MAX = 8;
+  const MAX = 6;
   const MAX_SIDE = 1600;
 
   const years = () => {
