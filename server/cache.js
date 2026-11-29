@@ -1,7 +1,9 @@
 // Tiny in-memory "micro cache" for the public, anonymous read endpoints (car list / details / filters).
 // A busy page can be requested hundreds of times per second; answering from memory for a few seconds
 // takes almost all the load off the database. Logged-in users always get a fresh answer.
-const TTL = process.env.MICROCACHE_MS !== undefined ? Number(process.env.MICROCACHE_MS) : 10000;
+// Off by default on Vercel: every function instance has its own memory, so a change made through one instance would not
+// clear the copy cached in another (visitors could see an approved car a few seconds late).
+const TTL = process.env.MICROCACHE_MS !== undefined ? Number(process.env.MICROCACHE_MS) : process.env.VERCEL ? 0 : 10000;
 const MAX_ENTRIES = 500;
 const store = new Map();
 

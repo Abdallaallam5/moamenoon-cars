@@ -3,7 +3,7 @@
 //   npm run admin -- --email=me@x.com   -> asks only for the password
 // The password is typed in your terminal (hidden) and stored hashed - it is never written to a file.
 const readline = require('readline');
-const { db } = require('../server/db');
+const { col, nextId, close } = require('../server/db');
 const { hashPassword } = require('../server/auth');
 const { parseEmail, ValidationError } = require('../server/validate');
 const cfg = require('../server/config');
@@ -40,16 +40,18 @@ async function ask(question, hidden = false) {
   }
 
   const hash = await hashPassword(password);
-  const row = db.prepare('SELECT id, role FROM users WHERE email = ?').get(email);
+  const users = await col('users');
+  const row = await users.findOne({ email });
   if (row) {
-    db.prepare("UPDATE users SET pass_hash = ?, role = 'admin', status = 'active' WHERE id = ?").run(hash, row.id);
+    await users.updateOne({ _id: row._id }, { $set: { pass_hash: hash, role: 'admin', status: 'active' } });
     console.log(`\nDone: ${email} is now an admin and its password was updated.`);
   } else {
-    db.prepare("INSERT INTO users (email,name,phone,pass_hash,role,status) VALUES (?,?,?,?,'admin','active')").run(email, 'Admin', '0', hash);
+    await users.insertOne({ _id: await nextId('users'), email, name: 'Admin', phone: '0', business: null, pass_hash: hash, role: 'admin', status: 'active', lang: 'ar', reason: null, created_at: new Date(), decided_at: null });
     console.log(`\nDone: admin account created for ${email}.`);
   }
   console.log('Log in from /auth.html with this email and the password you just typed.');
   rl.close();
+  await close();
 })().catch((e) => {
   const msg = e instanceof ValidationError ? `Invalid ${e.field}: ${e.code}` : e.message;
   console.error(`\nFailed: ${msg}`);

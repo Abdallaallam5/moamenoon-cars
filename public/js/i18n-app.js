@@ -166,6 +166,7 @@ Object.assign(window.I18N.ar, {
   cf_saved_review: 'تم إرسال السيارة للمراجعة',
   cf_saved: 'تم الحفظ',
   cf_working: 'جارٍ الحفظ...',
+  cf_uploading: 'جارٍ رفع الصور {n}/{t}...',
   cf_select: 'اختر...',
   cf_none: 'غير محدد',
 
@@ -218,6 +219,8 @@ Object.assign(window.I18N.ar, {
   err_ACCOUNT_SUSPENDED: 'هذا الحساب موقوف، تواصل مع الإدارة',
   err_RATE_LIMIT: 'محاولات كثيرة، حاول مرة أخرى بعد قليل',
   err_BUSY: 'السيرفر مشغول بمعالجة صور أخرى، حاول مرة أخرى بعد ثوانٍ',
+  err_UPLOAD_FAILED: 'تعذّر رفع الصور، تأكد من الإنترنت وحاول مرة أخرى',
+  err_UPLOADS_OFF: 'رفع الصور غير متاح حاليًا، تواصل مع إدارة الموقع',
   err_CAR_LIMIT: 'وصلت للحد الأقصى لعدد السيارات المسموح به لحسابك',
   err_UNAUTHORIZED: 'يجب تسجيل الدخول أولًا',
   err_FORBIDDEN: 'غير مسموح لك بهذا الإجراء',
@@ -402,6 +405,7 @@ Object.assign(window.I18N.en, {
   cf_saved_review: 'Car sent for review',
   cf_saved: 'Saved',
   cf_working: 'Saving...',
+  cf_uploading: 'Uploading photos {n}/{t}...',
   cf_select: 'Select...',
   cf_none: 'Not specified',
 
@@ -452,6 +456,8 @@ Object.assign(window.I18N.en, {
   err_ACCOUNT_SUSPENDED: 'This account is suspended, contact the admin',
   err_RATE_LIMIT: 'Too many attempts, please try again shortly',
   err_BUSY: 'The server is busy processing other photos, please try again in a few seconds',
+  err_UPLOAD_FAILED: 'The photos could not be uploaded, check your connection and try again',
+  err_UPLOADS_OFF: 'Photo uploads are not available right now, please contact the site admin',
   err_CAR_LIMIT: 'You have reached the maximum number of cars allowed for your account',
   err_UNAUTHORIZED: 'Please log in first',
   err_FORBIDDEN: 'You are not allowed to do this',

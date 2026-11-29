@@ -33,6 +33,40 @@ window.CarForm = (() => {
     throw e;
   }
 
+  /**
+   * Sends the new photos straight from the browser to Cloudinary (one signed permission per photo, asked from our server).
+   * Each photo keeps its receipt, so pressing "save" again after fixing a form error does not upload it twice.
+   */
+  async function uploadNew(items, onProgress) {
+    const todo = items.filter((i) => i.kind === 'new' && !i.uploaded);
+    if (!todo.length) return;
+    const { url, tickets } = await S.api('/uploads/sign', { method: 'POST', body: { count: todo.length } });
+    let done = 0;
+    onProgress(done, todo.length);
+    await Promise.all(
+      todo.map(async (item, n) => {
+        const fd = new FormData();
+        Object.entries(tickets[n]).forEach(([k, v]) => fd.append(k, v));
+        fd.append('file', item.blob, 'photo.jpg');
+        let res;
+        try {
+          res = await fetch(url, { method: 'POST', body: fd });
+        } catch (_) {
+          res = null;
+        }
+        const data = res ? await res.json().catch(() => null) : null;
+        if (!res || !res.ok || !data || !data.public_id) {
+          const e = new Error('UPLOAD_FAILED');
+          e.code = data && data.error && /format|image/i.test(data.error.message || '') ? 'BAD_IMAGE' : 'UPLOAD_FAILED';
+          e.field = 'images';
+          throw e;
+        }
+        item.uploaded = { public_id: data.public_id, version: data.version, signature: data.signature };
+        onProgress(++done, todo.length);
+      })
+    );
+  }
+
   const sel = (id, label, options, value, required) =>
     `<div class="f" data-f="${id}"><label for="cf_${id}">${esc(label)}${required ? '<span class="req">*</span>' : ''}</label>
       <select id="cf_${id}" name="${id}"><option value="">${esc(t('cf_select'))}</option>${options
@@ -180,17 +214,19 @@ window.CarForm = (() => {
       if (!admin && !form.elements.whatsapp.value.trim()) return fail('whatsapp', t('err_INVALID_WHATSAPP'));
       if (!items.length) return fail('images', t('err_NO_IMAGES'));
 
-      const fd = new FormData();
-      ['category', 'condition', 'brand', 'model', 'year', 'price', 'mileage', 'engine_cc', 'transmission', 'fuel', 'color', 'whatsapp', 'description'].forEach((k) => fd.append(k, form.elements[k].value.trim()));
-      fd.append('keep', JSON.stringify(items.filter((i) => i.kind === 'old').map((i) => i.id)));
-      items.filter((i) => i.kind === 'new').forEach((i, n) => fd.append('images', i.blob, `photo-${n}.jpg`));
+      const body = {};
+      ['category', 'condition', 'brand', 'model', 'year', 'price', 'mileage', 'engine_cc', 'transmission', 'fuel', 'color', 'whatsapp', 'description'].forEach((k) => { body[k] = form.elements[k].value.trim(); });
 
       const btn = $('#cfSubmit', wrap);
       const label = btn.textContent;
       btn.disabled = true;
       btn.textContent = t('cf_working');
       try {
-        await S.api(car ? `${base}/${car.id}` : base, { method: car ? 'PUT' : 'POST', form: fd });
+        await uploadNew(items, (done, total) => { btn.textContent = t('cf_uploading').replace('{n}', done).replace('{t}', total); });
+        btn.textContent = t('cf_working');
+        // photos in display order: existing ones by id, new ones by Cloudinary's signed receipt
+        body.images = items.map((i) => (i.kind === 'old' ? { id: i.id } : i.uploaded));
+        await S.api(car ? `${base}/${car.id}` : base, { method: car ? 'PUT' : 'POST', body });
         S.toast(t(admin ? 'cf_saved' : 'cf_saved_review'));
         close();
         if (onSaved) onSaved();

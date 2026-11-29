@@ -1,9 +1,10 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
-const { db } = require('../db');
-const { hashPassword, verifyPassword, setSession, clearSession, publicUser } = require('../auth');
+const { col, nextId } = require('../db');
+const { hashPassword, verifyPassword, setSession, clearSession, publicUser, withId } = require('../auth');
 const { parseSignup, parseEmail, ValidationError } = require('../validate');
 const mail = require('../mail');
+const { background } = require('../background');
 
 const router = express.Router();
 const limiter = (limit, windowMs, extra = {}) =>
@@ -18,20 +19,35 @@ router.get('/me', (req, res) => {
 
 router.post('/signup', limiter(20, 3600e3), async (req, res) => {
   const d = parseSignup(req.body || {});
-  if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(d.email)) throw Object.assign(new ValidationError('EMAIL_TAKEN', 'email'), { status: 409 });
+  const users = await col('users');
+  if (await users.findOne({ email: d.email }, { projection: { _id: 1 } })) throw Object.assign(new ValidationError('EMAIL_TAKEN', 'email'), { status: 409 });
 
   const isDealer = d.type === 'dealer';
-  const hash = await hashPassword(d.password);
-  const r = db
-    .prepare('INSERT INTO users (email,name,phone,business,pass_hash,role,status,lang) VALUES (?,?,?,?,?,?,?,?)')
-    .run(d.email, d.name, d.phone, d.business, hash, d.type, isDealer ? 'pending' : 'active', d.lang);
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(r.lastInsertRowid);
+  const doc = {
+    _id: await nextId('users'),
+    email: d.email,
+    name: d.name,
+    phone: d.phone,
+    business: d.business,
+    pass_hash: await hashPassword(d.password),
+    role: d.type,
+    status: isDealer ? 'pending' : 'active',
+    lang: d.lang,
+    reason: null,
+    created_at: new Date(),
+    decided_at: null,
+  };
+  try {
+    await users.insertOne(doc);
+  } catch (e) {
+    // two sign-ups with the same email at the same moment: the unique index stops the second one
+    if (e && e.code === 11000) throw Object.assign(new ValidationError('EMAIL_TAKEN', 'email'), { status: 409 });
+    throw e;
+  }
+  const user = withId(doc);
 
   setSession(res, user.id);
-  if (isDealer) {
-    mail.newDealerRequest(user);
-    mail.dealerReceived(user);
-  }
+  if (isDealer) background(Promise.all([mail.newDealerRequest(user), mail.dealerReceived(user)]));
   res.status(201).json({ user: publicUser(user) });
 });
 
@@ -39,7 +55,7 @@ router.post('/signup', limiter(20, 3600e3), async (req, res) => {
 router.post('/login', limiter(15, 900e3, { skipSuccessfulRequests: true }), async (req, res) => {
   const email = parseEmail((req.body || {}).email);
   const password = String((req.body || {}).password || '');
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+  const user = withId(await (await col('users')).findOne({ email }));
   const ok = await verifyPassword(password, user ? user.pass_hash : DUMMY_HASH);
   if (!user || !ok) return res.status(401).json({ error: 'BAD_LOGIN' });
   if (user.status === 'suspended') return res.status(403).json({ error: 'ACCOUNT_SUSPENDED' });

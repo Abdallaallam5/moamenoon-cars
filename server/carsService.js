@@ -1,206 +1,196 @@
-const { db, tx } = require('./db');
-const { saveImages, removeFiles, thumbName, MAX_IMAGES } = require('./upload');
+const { col, nextId } = require('./db');
 const { ValidationError, CATEGORIES } = require('./validate');
+const cdn = require('./cloudinary');
 const cache = require('./cache');
+const { background } = require('./background');
 
 const MAX_CARS_PER_OWNER = Number(process.env.MAX_CARS_PER_DEALER) || 300;
 
-const BASE = `
-SELECT c.*,
-  u.role AS owner_role, u.business AS owner_business, u.name AS owner_name, u.email AS owner_email, u.phone AS owner_phone,
-  (SELECT file FROM car_images i WHERE i.car_id = c.id ORDER BY i.position, i.id LIMIT 1) AS cover,
-  (SELECT COUNT(*) FROM car_images i WHERE i.car_id = c.id) AS image_count
-FROM cars c JOIN users u ON u.id = c.owner_id`;
-
-const imgUrl = (f) => (f ? `/uploads/${f}` : null);
+/** 'YYYY-MM-DD HH:MM:SS' (UTC) - the format the UI expects */
+const fmt = (d) => (d instanceof Date ? d.toISOString().slice(0, 19).replace('T', ' ') : d || null);
 
 /** Public shape - never exposes the seller's personal details. */
 function toCar(r, { owner = false, admin = false } = {}) {
+  const imgs = r.images || [];
+  const o = r.owner || {};
   const car = {
-    id: r.id,
+    id: r._id,
     category: r.category,
     brand: r.brand,
     model: r.model,
     year: r.year,
     condition: r.condition,
-    price: r.price,
-    mileage: r.mileage,
-    transmission: r.transmission,
-    fuel: r.fuel,
-    color: r.color,
-    engine_cc: r.engine_cc,
+    price: r.price ?? null,
+    mileage: r.mileage ?? null,
+    transmission: r.transmission ?? null,
+    fuel: r.fuel ?? null,
+    color: r.color ?? null,
+    engine_cc: r.engine_cc ?? null,
     // public on purpose: the dealer typed it in the car form as the contact number for this listing
-    whatsapp: r.whatsapp,
+    whatsapp: r.whatsapp ?? null,
     status: r.status,
     featured: Boolean(r.featured),
-    cover: imgUrl(r.cover ? thumbName(r.cover) : null), // small version: this is what list cards load
-    image_count: r.image_count,
-    published_at: r.published_at,
-    seller: r.owner_role === 'admin' ? { type: 'showroom', name: null } : { type: 'dealer', name: r.owner_business || null },
+    cover: imgs.length ? cdn.thumbUrl(imgs[0]) : null, // small version: this is what list cards load
+    image_count: imgs.length,
+    published_at: fmt(r.published_at),
+    seller: o.role === 'admin' ? { type: 'showroom', name: null } : { type: 'dealer', name: o.business || null },
   };
   if (owner || admin) {
-    car.reject_reason = r.reject_reason;
-    car.created_at = r.created_at;
-    car.updated_at = r.updated_at;
+    car.reject_reason = r.reject_reason ?? null;
+    car.created_at = fmt(r.created_at);
+    car.updated_at = fmt(r.updated_at);
   }
   if (admin) {
-    car.owner = { id: r.owner_id, name: r.owner_name, email: r.owner_email, phone: r.owner_phone, business: r.owner_business, role: r.owner_role };
+    car.owner = { id: r.owner_id, name: o.name, email: o.email, phone: o.phone, business: o.business, role: o.role };
   }
   return car;
 }
 
-function imagesOf(carId) {
-  return db.prepare('SELECT id, file FROM car_images WHERE car_id = ? ORDER BY position, id').all(carId);
+const OWNER_FIELDS = { role: 1, business: 1, name: 1, email: 1, phone: 1, lang: 1 };
+
+async function withOwners(cars) {
+  const ids = [...new Set(cars.map((c) => c.owner_id))];
+  const owners = await (await col('users')).find({ _id: { $in: ids } }, { projection: OWNER_FIELDS }).toArray();
+  const byId = new Map(owners.map((u) => [u._id, u]));
+  return cars.map((c) => ({ ...c, owner: byId.get(c.owner_id) || {} }));
 }
 
-function getCarRow(id) {
-  return db.prepare(`${BASE} WHERE c.id = ?`).get(id);
+/** A car with its owner, or null. */
+async function getCarRow(id) {
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const car = await (await col('cars')).findOne({ _id: id });
+  return car ? (await withOwners([car]))[0] : null;
 }
 
 function getDetail(row, opts) {
   const car = toCar(row, opts);
-  car.description = row.description;
-  car.images = imagesOf(row.id).map((i) => ({ id: i.id, url: imgUrl(i.file), thumb: imgUrl(thumbName(i.file)) }));
+  car.description = row.description ?? null;
+  car.images = (row.images || []).map((i) => ({ id: i.id, url: cdn.fullUrl(i), thumb: cdn.thumbUrl(i) }));
   return car;
 }
 
 /* ---------- listing ---------- */
 const ORDERS = {
-  new: 'c.featured DESC, COALESCE(c.published_at, c.created_at) DESC, c.id DESC',
-  price_asc: 'c.price IS NULL, c.price ASC, c.id DESC',
-  price_desc: 'c.price DESC, c.id DESC',
+  new: { featured: -1, sort_date: -1, _id: -1 },
+  price_asc: { _no_price: 1, price: 1, _id: -1 }, // cars without a price go last
+  price_desc: { price: -1, _id: -1 },
 };
 
-function listCars({ where = [], params = [], sort = 'new', page = 1, pageSize = 12, soldLast = false, view = {} }) {
-  const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  // every filter only touches the cars table, so counting needs no join
-  const total = db.prepare(`SELECT COUNT(*) AS n FROM cars c ${w}`).get(...params).n;
-  // soldLast (public list only shows 'published' + 'sold'): 'published' < 'sold' alphabetically, so ordering by status puts
-  // available cars first AND lets the index in db.js do the sorting
-  const order = (soldLast ? 'c.status ASC, ' : '') + (ORDERS[sort] || ORDERS.new);
-  // Pick and sort the page first (cheap: cars table only), and only THEN look up cover photo / photo count / seller for those
-  // few rows. Doing the lookups for every matching car before sorting is what made this query slow on a big catalogue.
-  const rows = db
-    .prepare(
-      `SELECT c.*,
-         u.role AS owner_role, u.business AS owner_business, u.name AS owner_name, u.email AS owner_email, u.phone AS owner_phone,
-         (SELECT file FROM car_images i WHERE i.car_id = c.id ORDER BY i.position, i.id LIMIT 1) AS cover,
-         (SELECT COUNT(*) FROM car_images i WHERE i.car_id = c.id) AS image_count
-       FROM (SELECT * FROM cars c ${w} ORDER BY ${order} LIMIT ? OFFSET ?) c
-       JOIN users u ON u.id = c.owner_id
-       ORDER BY ${order}`
-    )
-    .all(...params, pageSize, (page - 1) * pageSize);
-  return { items: rows.map((r) => toCar(r, view)), total, page, pageSize };
+async function listCars({ filter = {}, sort = 'new', page = 1, pageSize = 12, soldLast = false, view = {} }) {
+  const cars = await col('cars');
+  // soldLast: 'published' < 'sold' alphabetically, so sorting by status puts available cars first (and matches the index)
+  const order = { ...(soldLast ? { status: 1 } : {}), ...(ORDERS[sort] || ORDERS.new) };
+  const pipeline = [{ $match: filter }];
+  if (order._no_price) pipeline.push({ $addFields: { _no_price: { $cond: [{ $eq: [{ $ifNull: ['$price', null] }, null] }, 1, 0] } } });
+  pipeline.push({ $sort: order }, { $skip: (page - 1) * pageSize }, { $limit: pageSize });
+  const [rows, total] = await Promise.all([cars.aggregate(pipeline).toArray(), cars.countDocuments(filter)]);
+  return { items: (await withOwners(rows)).map((r) => toCar(r, view)), total, page, pageSize };
 }
 
-const escLike = (s) => s.replace(/[\\%_]/g, (m) => `\\${m}`);
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const intOr = (v, d) => (Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : d);
 
 /** Filters shared by the public list and the favourites list. */
 function publicFilters(q) {
-  const where = ["c.status IN ('published','sold')"];
-  const params = [];
-  if (CATEGORIES.includes(q.category)) { where.push('c.category = ?'); params.push(q.category); }
-  if (['new', 'used'].includes(q.condition)) { where.push('c.condition = ?'); params.push(q.condition); }
-  if (typeof q.brand === 'string' && q.brand.trim()) { where.push('c.brand = ? COLLATE NOCASE'); params.push(q.brand.trim().slice(0, 60)); }
+  const f = { status: { $in: ['published', 'sold'] } };
+  if (CATEGORIES.includes(q.category)) f.category = q.category;
+  if (['new', 'used'].includes(q.condition)) f.condition = q.condition;
+  if (typeof q.brand === 'string' && q.brand.trim()) f.brand_lc = q.brand.trim().slice(0, 60).toLowerCase();
   if (typeof q.q === 'string' && q.q.trim()) {
-    // brand / model / colour. (Searching the long description too made every search ~60% slower for little gain.)
-    where.push("(c.brand LIKE ? ESCAPE '\\' OR c.model LIKE ? ESCAPE '\\' OR c.color LIKE ? ESCAPE '\\')");
-    const like = `%${escLike(q.q.trim().slice(0, 80))}%`;
-    params.push(like, like, like);
+    const re = new RegExp(escRe(q.q.trim().slice(0, 80)), 'i');
+    f.$or = [{ brand: re }, { model: re }, { color: re }];
   }
-  if (intOr(q.yearMin, 0)) { where.push('c.year >= ?'); params.push(intOr(q.yearMin, 0)); }
-  if (intOr(q.priceMax, 0)) { where.push('c.price <= ?'); params.push(intOr(q.priceMax, 0)); }
-  return { where, params };
+  if (intOr(q.yearMin, 0)) f.year = { $gte: intOr(q.yearMin, 0) };
+  if (intOr(q.priceMax, 0)) f.price = { $lte: intOr(q.priceMax, 0) };
+  return f;
 }
 
 function pageArgs(q) {
   return { page: intOr(q.page, 1), pageSize: Math.min(intOr(q.pageSize, 12), 48), sort: q.sort };
 }
 
-/* ---------- writes ---------- */
-const INSERT_CAR = `INSERT INTO cars (owner_id,category,brand,model,year,condition,price,mileage,transmission,fuel,color,engine_cc,description,whatsapp,status,published_at)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
-
-async function createCar(ownerId, d, files, status) {
-  if (!files.length) throw new ValidationError('NO_IMAGES', 'images');
-  if (db.prepare('SELECT COUNT(*) AS n FROM cars WHERE owner_id = ?').get(ownerId).n >= MAX_CARS_PER_OWNER) {
-    throw Object.assign(new ValidationError('CAR_LIMIT', 'cars'), { status: 409 });
+/* ---------- photos ---------- */
+/**
+ * images: the photos in display order. Each item is either
+ *   { id }                                  an existing photo of this car (edits only), or
+ *   { public_id, version, signature }       a photo the browser just uploaded to Cloudinary.
+ */
+async function resolveImages(list, uploaderId, existing = []) {
+  if (!Array.isArray(list) || !list.length) throw new ValidationError('NO_IMAGES', 'images');
+  if (list.length > cdn.MAX_IMAGES) throw new ValidationError('TOO_MANY_IMAGES', 'images');
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    let img;
+    if (item && item.id !== undefined && item.public_id === undefined) {
+      img = existing.find((e) => e.id === Number(item.id));
+      if (!img) throw new ValidationError('BAD_IMAGE', 'images');
+    } else {
+      img = { ...cdn.verifyUpload(item, uploaderId), id: await nextId('images') };
+    }
+    if (seen.has(img.public_id)) continue;
+    seen.add(img.public_id);
+    out.push(img);
   }
-  const names = await saveImages(files);
-  try {
-    const id = tx(() => {
-      const r = db
-        .prepare(INSERT_CAR)
-        .run(ownerId, d.category, d.brand, d.model, d.year, d.condition, d.price, d.mileage, d.transmission, d.fuel, d.color, d.engine_cc, d.description, d.whatsapp, status, status === 'published' ? new Date().toISOString().slice(0, 19).replace('T', ' ') : null);
-      const id = Number(r.lastInsertRowid);
-      const ins = db.prepare('INSERT INTO car_images (car_id,file,position) VALUES (?,?,?)');
-      names.forEach((n, i) => ins.run(id, n, i));
-      return id;
-    });
-    cache.clear();
-    return id;
-  } catch (e) {
-    removeFiles(names);
-    throw e;
-  }
+  return out;
 }
 
-/**
- * keepIds: ids of existing images to keep, in display order (null = keep all).
- * status:  new status, or undefined to leave it as is.
- */
-async function updateCar(car, d, { keepIds = null, files = [], status } = {}) {
-  const existing = imagesOf(car.id);
-  const keep = (keepIds === null ? existing.map((i) => i.id) : keepIds).filter((id) => existing.some((e) => e.id === id));
-  if (keep.length + files.length < 1) throw new ValidationError('NO_IMAGES', 'images');
-  if (keep.length + files.length > MAX_IMAGES) throw new ValidationError('TOO_MANY_IMAGES', 'images');
+/* ---------- writes ---------- */
+const now = () => new Date();
 
-  const names = await saveImages(files);
-  const drop = existing.filter((e) => !keep.includes(e.id));
-  try {
-    tx(() => {
-      db.prepare(
-        `UPDATE cars SET category=?,brand=?,model=?,year=?,condition=?,price=?,mileage=?,transmission=?,fuel=?,color=?,engine_cc=?,description=?,whatsapp=?,updated_at=datetime('now') WHERE id=?`
-      ).run(d.category, d.brand, d.model, d.year, d.condition, d.price, d.mileage, d.transmission, d.fuel, d.color, d.engine_cc, d.description, d.whatsapp, car.id);
-      if (status) {
-        db.prepare('UPDATE cars SET status = ?, reject_reason = NULL WHERE id = ?').run(status, car.id);
-      }
-      for (const e of drop) db.prepare('DELETE FROM car_images WHERE id = ?').run(e.id);
-      keep.forEach((id, i) => db.prepare('UPDATE car_images SET position = ? WHERE id = ?').run(i, id));
-      const ins = db.prepare('INSERT INTO car_images (car_id,file,position) VALUES (?,?,?)');
-      names.forEach((n, j) => ins.run(car.id, n, keep.length + j));
-    });
-  } catch (e) {
-    removeFiles(names);
-    throw e;
+async function createCar(ownerId, d, imageList, status) {
+  const cars = await col('cars');
+  if ((await cars.countDocuments({ owner_id: ownerId })) >= MAX_CARS_PER_OWNER) {
+    throw Object.assign(new ValidationError('CAR_LIMIT', 'cars'), { status: 409 });
   }
-  removeFiles(drop.map((d2) => d2.file));
+  const images = await resolveImages(imageList, ownerId);
+  const t = now();
+  const id = await nextId('cars');
+  await cars.insertOne({
+    _id: id,
+    owner_id: ownerId,
+    ...d,
+    brand_lc: d.brand.toLowerCase(),
+    status,
+    reject_reason: null,
+    featured: false,
+    created_at: t,
+    updated_at: t,
+    published_at: status === 'published' ? t : null,
+    sort_date: t,
+    images,
+  });
+  cache.clear();
+  return id;
+}
+
+/** status: new status, or undefined to leave it as is. uploaderId: who uploaded any NEW photos. */
+async function updateCar(car, d, { images: imageList, status, uploaderId } = {}) {
+  const images = await resolveImages(imageList, uploaderId, car.images || []);
+  const set = { ...d, brand_lc: d.brand.toLowerCase(), images, updated_at: now() };
+  if (status) Object.assign(set, { status, reject_reason: null });
+  await (await col('cars')).updateOne({ _id: car._id }, { $set: set });
+  const kept = new Set(images.map((i) => i.public_id));
+  background(cdn.destroy((car.images || []).filter((i) => !kept.has(i.public_id)).map((i) => i.public_id)));
   cache.clear();
 }
 
-function deleteCar(id) {
-  const files = imagesOf(id).map((i) => i.file);
-  db.prepare('DELETE FROM cars WHERE id = ?').run(id);
-  removeFiles(files);
+async function setFields(id, fields) {
+  await (await col('cars')).updateOne({ _id: id }, { $set: { ...fields, updated_at: now() } });
+  cache.clear();
+}
+
+async function deleteCar(car) {
+  await (await col('cars')).deleteOne({ _id: car._id });
+  await (await col('favorites')).deleteMany({ car_id: car._id });
+  background(cdn.destroy((car.images || []).map((i) => i.public_id)));
   cache.clear();
 }
 
 /** Removes every car (and its photos) owned by a user - used when a user is deleted. */
-function deleteCarsOf(ownerId) {
-  for (const c of db.prepare('SELECT id FROM cars WHERE owner_id = ?').all(ownerId)) deleteCar(c.id);
+async function deleteCarsOf(ownerId) {
+  const cars = await (await col('cars')).find({ owner_id: ownerId }, { projection: { images: 1 } }).toArray();
+  for (const c of cars) await deleteCar(c);
 }
 
-function parseKeep(raw) {
-  if (raw === undefined || raw === null || raw === '') return null;
-  try {
-    const arr = JSON.parse(raw);
-    if (Array.isArray(arr) && arr.every((n) => Number.isInteger(n))) return arr;
-  } catch (_) {
-    /* fall through */
-  }
-  throw new ValidationError('BAD_REQUEST', 'images');
-}
-
-module.exports = { getCarRow, getDetail, toCar, listCars, publicFilters, pageArgs, createCar, updateCar, deleteCar, deleteCarsOf, parseKeep, imagesOf };
+module.exports = { getCarRow, getDetail, toCar, listCars, publicFilters, pageArgs, createCar, updateCar, setFields, deleteCar, deleteCarsOf, fmt };

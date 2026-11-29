@@ -1,6 +1,6 @@
 const crypto = require('crypto');
 const { promisify } = require('util');
-const { db } = require('./db');
+const { col } = require('./db');
 const { SECRET, IS_PROD } = require('./config');
 
 const scrypt = promisify(crypto.scrypt);
@@ -75,14 +75,15 @@ function clearSession(res) {
 }
 
 /* ---------- middleware ---------- */
-const getUser = db.prepare('SELECT * FROM users WHERE id = ?');
+/** MongoDB documents use _id; the rest of the code (and the API) uses id. */
+const withId = (doc) => (doc ? { ...doc, id: doc._id } : null);
 
-function attachUser(req, res, next) {
+async function attachUser(req, res, next) {
   req.user = null;
   const id = readToken(parseCookies(req.headers.cookie)[COOKIE]);
   if (id) {
-    const u = getUser.get(id);
-    if (u && u.status !== 'suspended') req.user = u;
+    const u = await (await col('users')).findOne({ _id: id });
+    if (u && u.status !== 'suspended') req.user = withId(u);
   }
   next();
 }
@@ -123,7 +124,7 @@ function requireSeller(req, res, next) {
 }
 
 function publicUser(u) {
-  return { id: u.id, email: u.email, name: u.name, phone: u.phone, business: u.business, role: u.role, status: u.status, lang: u.lang, reason: u.reason };
+  return { id: u.id ?? u._id, email: u.email, name: u.name, phone: u.phone, business: u.business, role: u.role, status: u.status, lang: u.lang, reason: u.reason };
 }
 
 module.exports = {
@@ -137,4 +138,5 @@ module.exports = {
   requireAdmin,
   requireSeller,
   publicUser,
+  withId,
 };

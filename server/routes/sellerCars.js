@@ -1,14 +1,12 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
-const { db } = require('../db');
 const svc = require('../carsService');
-const cache = require('../cache');
-const { receiveImages, uploadGate } = require('../upload');
 const { parseCar, ValidationError } = require('../validate');
 const mail = require('../mail');
+const { background } = require('../background');
 
-// A user can save/edit at most this many cars per hour (stops scripts from filling the disk)
-const uploadLimiter = rateLimit({
+// A user can save/edit at most this many cars per hour (stops scripts from filling the storage)
+const saveLimiter = rateLimit({
   windowMs: 3600e3,
   limit: (req) => (req.user && req.user.role === 'admin' ? 500 : 80),
   standardHeaders: true,
@@ -18,15 +16,16 @@ const uploadLimiter = rateLimit({
 });
 
 /**
- * Create / edit / delete cars.
+ * Create / edit / delete cars. Photos are uploaded by the browser straight to Cloudinary; the body only carries
+ * the car details plus `images` (see carsService.resolveImages).
  *  - admin: false -> dealer's own cars. New and edited cars go back to "pending" for the owner to review.
  *  - admin: true  -> the owner (admin) manages any car; his own cars are published immediately.
  */
 function makeRouter({ admin }) {
   const router = express.Router();
 
-  const loadCar = (req, res) => {
-    const row = svc.getCarRow(Number(req.params.id));
+  const loadCar = async (req, res) => {
+    const row = await svc.getCarRow(Number(req.params.id));
     if (!row || (!admin && row.owner_id !== req.user.id)) {
       res.status(404).json({ error: 'NOT_FOUND' });
       return null;
@@ -39,54 +38,52 @@ function makeRouter({ admin }) {
     if (!admin && req.user.role !== 'admin' && !data.whatsapp) throw new ValidationError('INVALID_WHATSAPP', 'whatsapp');
   };
 
-  const notifyAdmin = (carId) => {
-    const row = svc.getCarRow(carId);
-    if (row && row.owner_role !== 'admin') mail.newCarForReview(row, { name: row.owner_name, business: row.owner_business, email: row.owner_email });
+  const notifyAdmin = async (carId) => {
+    const row = await svc.getCarRow(carId);
+    if (row && row.owner.role !== 'admin') background(mail.newCarForReview(row, row.owner));
   };
 
   if (!admin) {
-    router.get('/', (req, res) => {
-      const out = svc.listCars({ where: ['c.owner_id = ?'], params: [req.user.id], pageSize: 48, view: { owner: true } });
-      res.json(out);
+    router.get('/', async (req, res) => {
+      res.json(await svc.listCars({ filter: { owner_id: req.user.id }, pageSize: 48, view: { owner: true } }));
     });
   }
 
-  // order matters: limits first, then the (memory-hungry) upload parsing, then the image processing
-  router.post('/', uploadLimiter, uploadGate, receiveImages, async (req, res) => {
-    const data = parseCar(req.body || {});
+  router.post('/', saveLimiter, async (req, res) => {
+    const body = req.body || {};
+    const data = parseCar(body);
     needWhatsapp(req, data);
     const status = req.user.role === 'admin' ? 'published' : 'pending';
-    const id = await svc.createCar(req.user.id, data, req.files || [], status);
-    if (status === 'pending') notifyAdmin(id);
+    const id = await svc.createCar(req.user.id, data, body.images, status);
+    if (status === 'pending') await notifyAdmin(id);
     res.status(201).json({ id, status });
   });
 
-  router.put('/:id', uploadLimiter, uploadGate, receiveImages, async (req, res) => {
-    const row = loadCar(req, res);
+  router.put('/:id', saveLimiter, async (req, res) => {
+    const row = await loadCar(req, res);
     if (!row) return;
-    const data = parseCar(req.body || {});
+    const body = req.body || {};
+    const data = parseCar(body);
     needWhatsapp(req, data);
-    const keepIds = svc.parseKeep(req.body && req.body.keep);
-    const resubmit = row.owner_role !== 'admin' && !admin ? 'pending' : undefined;
-    await svc.updateCar(row, data, { keepIds, files: req.files || [], status: resubmit });
-    if (resubmit) notifyAdmin(row.id);
+    const resubmit = row.owner.role !== 'admin' && !admin ? 'pending' : undefined;
+    await svc.updateCar(row, data, { images: body.images, status: resubmit, uploaderId: req.user.id });
+    if (resubmit) await notifyAdmin(row._id);
     res.json({ ok: true, status: resubmit || row.status });
   });
 
-  router.delete('/:id', (req, res) => {
-    const row = loadCar(req, res);
+  router.delete('/:id', async (req, res) => {
+    const row = await loadCar(req, res);
     if (!row) return;
-    svc.deleteCar(row.id);
+    await svc.deleteCar(row);
     res.json({ ok: true });
   });
 
   if (!admin) {
-    router.post('/:id/sold', (req, res) => {
-      const row = loadCar(req, res);
+    router.post('/:id/sold', async (req, res) => {
+      const row = await loadCar(req, res);
       if (!row) return;
       if (row.status !== 'published') return res.status(409).json({ error: 'BAD_STATE' });
-      db.prepare("UPDATE cars SET status='sold', updated_at=datetime('now') WHERE id=?").run(row.id);
-      cache.clear();
+      await svc.setFields(row._id, { status: 'sold' });
       res.json({ ok: true });
     });
   }

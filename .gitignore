@@ -1,8 +1,13 @@
 node_modules/
 .env
+.env.*
+!.env.example
+.session-secret
+backups/
 data/
 *.log
 *.zip
+.vercel/
 # old version of the site, kept only on the developer's machine
 client/
 # local editor / tool settings
