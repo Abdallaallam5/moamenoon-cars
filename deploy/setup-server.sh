@@ -20,7 +20,12 @@ if [ "$(id -u)" -ne 0 ]; then echo "Run as root (sudo -i)."; exit 1; fi
 echo "==> 1/8 system packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
-apt-get install -y curl ca-certificates gnupg sudo ufw nginx rsync unattended-upgrades certbot python3-certbot-nginx cron
+apt-get install -y curl ca-certificates gnupg sudo nginx rsync unattended-upgrades certbot python3-certbot-nginx cron
+
+# Oracle Cloud images manage the firewall with iptables rules (chain "InstanceServices") that also protect the boot
+# volume; Oracle warns that enabling ufw there can stop the instance from booting. Detect it and keep their setup.
+ORACLE=0
+grep -qs 'InstanceServices' /etc/iptables/rules.v4 && ORACLE=1
 
 echo "==> 2/8 Node.js 22"
 if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
@@ -72,9 +77,23 @@ systemctl enable --now nginx
 systemctl reload nginx
 
 echo "==> 6/8 firewall (only SSH + web ports are open)"
-ufw allow OpenSSH >/dev/null
-ufw allow 'Nginx Full' >/dev/null
-ufw --force enable
+if [ "$ORACLE" = 1 ]; then
+  # open 80/443 just before Oracle's catch-all REJECT rule and save it so it survives reboots (no ufw on Oracle)
+  for port in 80 443; do
+    if ! iptables -C INPUT -p tcp -m state --state NEW --dport "$port" -j ACCEPT 2>/dev/null; then
+      pos="$(iptables -L INPUT --line-numbers -n | awk '$2 == "REJECT" { print $1; exit }')"
+      iptables -I INPUT "${pos:-1}" -p tcp -m state --state NEW --dport "$port" -j ACCEPT
+    fi
+  done
+  netfilter-persistent save >/dev/null 2>&1 || iptables-save > /etc/iptables/rules.v4
+  echo "   Oracle Cloud detected: opened ports 80/443 in iptables."
+  echo "   ALSO open them in the Oracle console: VCN > Security List > Ingress rules (TCP 80 and 443 from 0.0.0.0/0)."
+else
+  apt-get install -y ufw
+  ufw allow OpenSSH >/dev/null
+  ufw allow 'Nginx Full' >/dev/null
+  ufw --force enable
+fi
 
 echo "==> 7/8 start the site with PM2 (auto-restarts, starts after a reboot)"
 sudo -u "$APP_USER" pm2 startOrReload "$APP_DIR/deploy/ecosystem.config.js" --update-env
@@ -88,11 +107,14 @@ install -m 755 "$APP_DIR/deploy/backup.sh" /usr/local/bin/moamenoon-backup
 mkdir -p /var/backups/moamenoon && chown "$APP_USER":"$APP_USER" /var/backups/moamenoon
 echo "30 3 * * * $APP_USER /usr/local/bin/moamenoon-backup >> /var/backups/moamenoon/backup.log 2>&1" > /etc/cron.d/moamenoon-backup
 
-if getent hosts "$DOMAIN" >/dev/null && certbot --nginx -d "$DOMAIN" -d "www.$DOMAIN" --non-interactive --agree-tos -m "$EMAIL" --redirect; then
+# only ask for www too when it exists (free names like x.duckdns.org / x.sslip.io may not have it)
+DOMAINS=(-d "$DOMAIN")
+getent hosts "www.$DOMAIN" >/dev/null && DOMAINS+=(-d "www.$DOMAIN")
+if getent hosts "$DOMAIN" >/dev/null && certbot --nginx "${DOMAINS[@]}" --non-interactive --agree-tos -m "$EMAIL" --redirect; then
   echo "   HTTPS is on."
 else
-  echo "   HTTPS was NOT set up (the domain probably does not point to this server yet)."
-  echo "   When it does, run:  certbot --nginx -d $DOMAIN -d www.$DOMAIN -m $EMAIL --agree-tos --redirect"
+  echo "   HTTPS was NOT set up (the domain probably does not point to this server yet, or ports 80/443 are closed)."
+  echo "   When it does, run:  certbot --nginx ${DOMAINS[*]} -m $EMAIL --agree-tos --redirect"
 fi
 
 echo
